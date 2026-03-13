@@ -28,93 +28,152 @@ const fbDb = getFirestore(fbApp);
 let _fbUid = null;
 let _fbSaveTimer = null;
 let _fbUnsubscribe = null;
+let _fbInitialLoadDone = false; // guard: skip onSnapshot during initial load
 
-// Save to Firestore (debounced 800ms)
+// ── Save to Firestore (debounced 1s)
 window.fbSave = function(data) {
   if (!_fbUid) return;
+  // Trim AI messages to last 30 to avoid Firestore 1MB doc limit
+  const payload = { ...data, _aiMsgs: (data._aiMsgs || []).slice(-30) };
   clearTimeout(_fbSaveTimer);
   _fbSaveTimer = setTimeout(async () => {
     try {
-      await setDoc(doc(fbDb, 'users', _fbUid), data);
+      await setDoc(doc(fbDb, 'users', _fbUid), payload);
     } catch(e) { console.warn('fbSave fail', e); }
-  }, 800);
+  }, 1000);
 };
 
-// Listen to real-time changes
-function startSync(uid) {
-  if (_fbUnsubscribe) _fbUnsubscribe();
-  _fbUnsubscribe = onSnapshot(doc(fbDb, 'users', uid), (snap) => {
-    if (snap.exists() && window._fbFirstLoad) {
-      window._fbFirstLoad = false;
+// ── Start real-time listener — fires on every change from any device
+function startRealtimeSync(uid) {
+  if (_fbUnsubscribe) _fbUnsubscribe(); // cleanup previous listener
+  _fbUnsubscribe = onSnapshot(
+    doc(fbDb, 'users', uid),
+    (snap) => {
+      // Skip the very first snapshot — already handled by getDoc in auth flow
+      if (!_fbInitialLoadDone) return;
+      if (!snap.exists()) return;
       const d = snap.data();
-      if (d && window.fbLoadData) window.fbLoadData(d);
-    }
-  }, (e) => console.warn('snapshot err', e));
+      if (d && window.fbLoadData) window.fbLoadData(d, false); // false = don't re-save (avoid loop)
+    },
+    (e) => console.warn('onSnapshot err', e)
+  );
 }
 
-// Auth state
+// ── Wait for app JS to be ready, then call callback
+function whenAppReady(cb) {
+  if (window.fbLoadData && window.fbInitApp && window.fbSetUser) {
+    cb();
+  } else {
+    // Poll until app JS functions are defined (handles module load race)
+    let tries = 0;
+    const t = setInterval(() => {
+      tries++;
+      if (window.fbLoadData && window.fbInitApp && window.fbSetUser) {
+        clearInterval(t); cb();
+      } else if (tries > 50) {
+        clearInterval(t);
+        console.error('SavePot: app JS not ready after 5s');
+      }
+    }, 100);
+  }
+}
+
+// ── Auth state change — fires on page load (auto-login) and sign in/out
 onAuthStateChanged(fbAuth, async (user) => {
   const loginScreen = document.getElementById('s-login');
   const appDiv = document.getElementById('app');
+
   if (user) {
     _fbUid = user.uid;
-    try {
-      const snap = await getDoc(doc(fbDb, 'users', _fbUid));
-      if (snap.exists() && window.fbLoadData) {
-        window._fbFirstLoad = false;
-        window.fbLoadData(snap.data());
-      } else {
-        if (window.fbInitApp) window.fbInitApp(true);
+    _fbInitialLoadDone = false;
+
+    whenAppReady(async () => {
+      try {
+        const snap = await getDoc(doc(fbDb, 'users', _fbUid));
+        if (snap.exists()) {
+          window.fbLoadData(snap.data(), true); // true = this is initial load
+        } else {
+          window.fbInitApp(); // new user or no cloud data
+        }
+      } catch(e) {
+        console.warn('getDoc fail, falling back to local', e);
+        window.fbInitApp(); // fallback to local/seed
       }
-    } catch(e) {
-      if (window.fbInitApp) window.fbInitApp(true);
-    }
-    if (window.fbSetUser) window.fbSetUser(user);
-    if (loginScreen) loginScreen.style.display = 'none';
-    if (appDiv) appDiv.style.display = 'flex';
+
+      _fbInitialLoadDone = true;
+      startRealtimeSync(_fbUid); // start listening for cross-device updates
+
+      window.fbSetUser(user);
+      if (loginScreen) loginScreen.style.display = 'none';
+      if (appDiv) appDiv.style.display = 'flex';
+    });
+
   } else {
+    // Signed out
     _fbUid = null;
+    _fbInitialLoadDone = false;
+    if (_fbUnsubscribe) { _fbUnsubscribe(); _fbUnsubscribe = null; }
     if (loginScreen) loginScreen.style.display = 'flex';
     if (appDiv) appDiv.style.display = 'none';
   }
 });
 
-// Handle redirect result (after returning from Google login page on mobile)
+// ── Handle redirect result after returning from Google login (mobile)
 getRedirectResult(fbAuth).then((result) => {
-  // onAuthStateChanged will handle the user automatically
+  // onAuthStateChanged handles everything — nothing to do here
 }).catch((e) => {
-  if (e.code !== 'auth/no-current-user') {
+  // Only show error for real errors, not the normal "no redirect pending" case
+  const ignoreCodes = ['auth/no-current-user', 'auth/null-user'];
+  if (!ignoreCodes.includes(e.code) && e.code) {
     console.error('redirect result error', e);
     const btn = document.getElementById('login-google-btn');
-    if (btn) { btn.disabled = false; btn.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg> Teruskan dengan Google'; }
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg> Teruskan dengan Google`;
+      const errMsg = e.code === 'auth/unauthorized-domain'
+        ? '⚠️ Domain belum dibenarkan di Firebase Console. Tambah auctorutilis.github.io ke Authorized Domains.'
+        : '⚠️ ' + (e.message || 'Cuba lagi');
+      const errEl = document.getElementById('login-error-msg');
+      if (errEl) { errEl.textContent = errMsg; errEl.style.display = 'block'; }
+    }
   }
 });
 
+// ── Sign in with Google
 window.fbSignInGoogle = async function() {
   const btn = document.getElementById('login-google-btn');
+  const errEl = document.getElementById('login-error-msg');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Memuatkan...'; }
+  if (errEl) errEl.style.display = 'none';
   try {
     const provider = new GoogleAuthProvider();
-    // Use redirect on mobile/PWA, popup on desktop
-    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    provider.setCustomParameters({ prompt: 'select_account' });
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.matchMedia('(display-mode: standalone)').matches;
     if (isMobile) {
       await signInWithRedirect(fbAuth, provider);
-      // Page will reload — onAuthStateChanged handles the rest
+      // Page redirects — onAuthStateChanged picks up on return
     } else {
       await signInWithPopup(fbAuth, provider);
-      // onAuthStateChanged handles the rest
+      // onAuthStateChanged fires automatically
     }
   } catch(e) {
     console.error('signIn fail', e);
-    if (btn) {
-      btn.disabled = false;
-      btn.innerHTML = '⚠️ ' + (e.message || 'Cuba lagi. Semak authorized domain.');
-    }
+    if (btn) { btn.disabled = false; btn.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg> Teruskan dengan Google`; }
+    const msg = e.code === 'auth/unauthorized-domain'
+      ? '⚠️ Domain belum dibenarkan. Tambah auctorutilis.github.io ke Firebase Authorized Domains.'
+      : e.code === 'auth/popup-closed-by-user'
+      ? '⚠️ Login dibatalkan. Cuba lagi.'
+      : '⚠️ ' + (e.message || 'Cuba lagi');
+    if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; }
   }
 };
 
+// ── Sign out
 window.fbSignOut = async function() {
-  try { await signOut(fbAuth); } catch(e) { console.warn(e); }
+  try {
+    if (_fbUnsubscribe) { _fbUnsubscribe(); _fbUnsubscribe = null; }
+    await signOut(fbAuth);
+  } catch(e) { console.warn('signOut err', e); }
 };
 </script>
 <style>
@@ -447,6 +506,7 @@ input[type=number]:focus,input[type=date]:focus,input[type=time]:focus{border-co
     <svg width="22" height="22" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>
     Teruskan dengan Google
   </button>
+  <div id="login-error-msg" style="display:none;margin-top:12px;max-width:320px;padding:10px 14px;border-radius:12px;background:rgba(255,59,85,.12);border:1px solid rgba(255,59,85,.3);font-size:12px;color:#FF3B55;text-align:center;line-height:1.5;"></div>
   <div class="login-features">
     <div class="login-feat"><div class="login-feat-ico">☁️</div><span>Data disimpan ke cloud — selamat selama-lamanya</span></div>
     <div class="login-feat"><div class="login-feat-ico">📱</div><span>Akses dari mana-mana peranti</span></div>
@@ -1184,27 +1244,40 @@ function applyData(d){
   S.txs=d.txs||[];S._aiMsgs=d._aiMsgs||[];
 }
 // Called by Firebase module when cloud data arrives
-window.fbLoadData = function(d){
+// isInitial=true: first load after login (save to localStorage cache)
+// isInitial=false: real-time update from another device (don't re-save to avoid loop)
+window.fbLoadData = function(d, isInitial){
   applyData(d);
-  try{localStorage.setItem(LS,JSON.stringify(d));}catch(e){}
+  if(isInitial){
+    try{localStorage.setItem(LS,JSON.stringify(d));}catch(e){}
+  }
   document.body.setAttribute('data-theme',S.theme);
   applyLabels();renderHome();renderPots();renderTxFull();
   startNotifTimer();
+  if(isInitial){
+    setTimeout(()=>{
+      try{
+        const L=S.lang==='ms';
+        const rm=S.pots.filter(p=>p.mission&&p.mission.active).reduce((a,p)=>a+getTodayAmt(p),0);
+        showToast('blue','👋 '+S.name,L?`Hari ini: RM${rm.toFixed(2)} perlu disimpan`:`Today: RM${rm.toFixed(2)} to save`);
+      }catch(e){}
+    },800);
+  }
 };
-// Called by Firebase module after login (isNew = no cloud data found)
-window.fbInitApp = function(isNew){
-  const loaded = load(); // try localStorage first (migration)
+// Called by Firebase module after login when no cloud data found
+window.fbInitApp = function(){
+  const loaded = load(); // try localStorage first (migration from old version)
   if(!loaded || !S.pots.length){ seedData(); }
   save(); // push to cloud
   document.body.setAttribute('data-theme',S.theme);
-  applyLabels();renderHome();startNotifTimer();
+  applyLabels();renderHome();renderPots();renderTxFull();startNotifTimer();
   setTimeout(()=>{
     try{
       const L=S.lang==='ms';
       const rm=S.pots.filter(p=>p.mission&&p.mission.active).reduce((a,p)=>a+getTodayAmt(p),0);
       showToast('blue','👋 '+S.name,L?`Hari ini: RM${rm.toFixed(2)} perlu disimpan`:`Today: RM${rm.toFixed(2)} to save`);
     }catch(e){}
-  },1000);
+  },800);
 };
 // Called when user signs in - update UI with their name/photo
 window.fbSetUser = function(user){
@@ -2383,10 +2456,15 @@ function openNotifSheet(){
 async function onNotifToggle(cb){
   const L=S.lang==='ms';
   if(cb.checked){
-    if(!('Notification' in window)){showToast('red','⚠️',L?'Pelayar ini tidak menyokong notifikasi':'Browser does not support notifications');cb.checked=false;return;}
+    if(!('Notification' in window)){
+      const pw=document.getElementById('nt-permission-warn');
+      if(pw){pw.style.display='block';}
+      _setTxt('nt-perm-text',L?'Notifikasi tidak disokong oleh pelayar ini. Safari iOS tidak menyokong notifikasi kecuali PWA (Add to Home Screen).':'Notifications not supported by this browser. Safari iOS does not support notifications unless added to Home Screen.');
+      cb.checked=false;return;
+    }
     if(Notification.permission==='denied'){
       const pw=document.getElementById('nt-permission-warn');if(pw)pw.style.display='block';
-      _setTxt('nt-perm-text',L?'Kebenaran notifikasi dinafikan. Semak tetapan pelayar.':'Notification permission denied. Check browser settings.');
+      _setTxt('nt-perm-text',L?'Kebenaran notifikasi dinafikan. Pergi ke Tetapan > Safari/Chrome > Notifikasi untuk benarkan.':'Notification permission denied. Go to Settings > Safari/Chrome > Notifications to allow.');
       cb.checked=false;return;
     }
     if(Notification.permission!=='granted'){
